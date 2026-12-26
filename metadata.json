@@ -1,0 +1,6 @@
+{
+  "name": "Clearframe Blueprint",
+  "description": "Product strategy, technical architecture, licensing guide, and validation roadmap for an original Android video player.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

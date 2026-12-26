@@ -1,0 +1,142 @@
+name: Build MXHDR Player APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies & build web app
+        run: |
+          npm install
+          npm run build
+
+      - name: Initialize Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap add android
+          npx cap sync android
+
+      - name: Configure Kotlin, LibVLC, Manifest & native bridge
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          // 1. Add Kotlin Gradle plugin to root android/build.gradle
+          const rootGradlePath = 'android/build.gradle';
+          let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+          if (!rootGradle.includes('kotlin-gradle-plugin')) {
+            rootGradle = rootGradle.replace(
+              /dependencies\s*\{/,
+              `dependencies {\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24'`
+            );
+            fs.writeFileSync(rootGradlePath, rootGradle);
+          }
+
+          // 2. Enable kotlin-android plugin, jvmTarget, and LibVLC in android/app/build.gradle
+          const appGradlePath = 'android/app/build.gradle';
+          let appGradle = fs.readFileSync(appGradlePath, 'utf8');
+          const javaMatch = appGradle.match(/VERSION_(\d+)/);
+          const jvmTarget = javaMatch ? javaMatch[1] : '21';
+          if (!appGradle.includes('kotlin-android')) {
+            appGradle = `apply plugin: 'kotlin-android'\n` + appGradle;
+          }
+          if (!appGradle.includes('kotlinOptions')) {
+            appGradle = appGradle.replace(
+              /android\s*\{/,
+              `android {\n    kotlinOptions {\n        jvmTarget = '${jvmTarget}'\n    }`
+            );
+          }
+          if (!appGradle.includes('libvlc-all')) {
+            appGradle = appGradle.replace(
+              /dependencies\s*\{/,
+              `dependencies {\n    implementation "org.videolan.android:libvlc-all:3.6.0"`
+            );
+          }
+          fs.writeFileSync(appGradlePath, appGradle);
+
+          // 3. Copy Kotlin native bridge files and remove duplicate MainActivity.java
+          const pkgDir = 'android/app/src/main/java/app/clearframe/player';
+          fs.mkdirSync(pkgDir, { recursive: true });
+          const defaultJava = path.join(pkgDir, 'MainActivity.java');
+          if (fs.existsSync(defaultJava)) fs.unlinkSync(defaultJava);
+
+          for (const file of ['MainActivity.kt', 'ClearframeNativeBridge.kt', 'NativePlayerActivity.kt']) {
+            fs.copyFileSync(path.join('android-native', file), path.join(pkgDir, file));
+          }
+
+          // 4. Merge permissions, app label & NativePlayerActivity into AndroidManifest.xml
+          const manifestPath = 'android/app/src/main/AndroidManifest.xml';
+          let manifest = fs.readFileSync(manifestPath, 'utf8');
+          const perms = [
+            '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+            '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
+            '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+          ];
+          for (const p of perms) {
+            if (!manifest.includes(p.match(/android:name="([^"]+)"/)[1])) {
+              manifest = manifest.replace(/<application/, `${p}\n    <application`);
+            }
+          }
+          manifest = manifest.replace(
+            /<application([^>]*)>/,
+            (m, attrs) => {
+              let out = attrs;
+              if (!out.includes('android:hardwareAccelerated')) out += ' android:hardwareAccelerated="true"';
+              if (!out.includes('android:usesCleartextTraffic')) out += ' android:usesCleartextTraffic="true"';
+              return `<application${out}>`;
+            }
+          );
+          if (!manifest.includes('NativePlayerActivity')) {
+            const activityXml =
+              '\n        <activity\n' +
+              '            android:name=".NativePlayerActivity"\n' +
+              '            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"\n' +
+              '            android:screenOrientation="sensorLandscape"\n' +
+              '            android:exported="false" />';
+            manifest = manifest.replace('</application>', `${activityXml}\n    </application>`);
+          }
+          fs.writeFileSync(manifestPath, manifest);
+
+          // 5. Set Android app label to MXHDR Player
+          const stringsPath = 'android/app/src/main/res/values/strings.xml';
+          if (fs.existsSync(stringsPath)) {
+            let strings = fs.readFileSync(stringsPath, 'utf8');
+            strings = strings
+              .replace(/<string name="app_name">[^<]*<\/string>/, '<string name="app_name">MXHDR Player</string>')
+              .replace(/<string name="title_activity_main">[^<]*<\/string>/, '<string name="title_activity_main">MXHDR Player</string>');
+            fs.writeFileSync(stringsPath, strings);
+          }
+          EOF
+
+      - name: Sync Android & assemble Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload MXHDR Player APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MXHDR-Player-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
